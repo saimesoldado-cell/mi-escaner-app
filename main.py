@@ -19,14 +19,14 @@ ACTIVOS = [
 ]
 HISTORIAL_FILE = "historial_operaciones.json"
 
-def obtener_velas_cerradas(par, intervalo="5m", limite=400):
+def obtener_velas_cerradas(par, intervalo="5m", limite=300):
     ahora_utc = pd.Timestamp.now(tz="UTC")
     corte = ahora_utc.floor("5min" if intervalo == "5m" else "1min")
     try:
         symbol = par.replace("/", "")
         url = f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval={intervalo}&limit={limite}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=8) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
         filas = [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])] for k in raw]
         fuente = "Binance Vision"
@@ -35,7 +35,7 @@ def obtener_velas_cerradas(par, intervalo="5m", limite=400):
         min_k = 5 if intervalo == "5m" else 1
         url = f"https://api.kraken.com/0/public/OHLC?pair={par_alt}&interval={min_k}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         result = data.get("result", {})
         clave = next((k for k in result.keys() if k != "last"), None)
@@ -49,7 +49,7 @@ def obtener_velas_cerradas(par, intervalo="5m", limite=400):
     return df[["open", "high", "low", "close", "volume"]].astype(float), fuente
 
 def evaluar_par_5m(par, umbral_min=60.0):
-    df, fuente = obtener_velas_cerradas(par, "5m", 400)
+    df, fuente = obtener_velas_cerradas(par, "5m", 300)
     d = df.copy()
     rango = (d["high"] - d["low"]).replace(0, np.nan)
     cuerpo = d["close"] - d["open"]
@@ -89,9 +89,9 @@ def evaluar_par_5m(par, umbral_min=60.0):
         "vol_rel", "stoch_k", "stoch_d", "stoch_spread",
         "cuerpo_rel", "rechazo_sup", "rechazo_inf", "envolvente_neta"
     ]
-    train = d.iloc[:-1].dropna(subset=cols + ["target_up"]).iloc[-220:]
+    train = d.iloc[:-1].dropna(subset=cols + ["target_up"]).iloc[-200:]
     ult = d.iloc[-1]
-    if len(train) < 70 or ult[cols].isna().any():
+    if len(train) < 60 or ult[cols].isna().any():
         return None
 
     modelo = make_pipeline(StandardScaler(), LogisticRegression(C=0.25, max_iter=500))
@@ -154,20 +154,25 @@ class RegistrarReq(BaseModel):
 class ResultadoReq(BaseModel):
     resultado: str
 
+@app.get("/api/ping")
+def api_ping():
+    return {"ok": True, "hora_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")}
+
 @app.post("/api/buscar")
 def api_buscar(req: EscaneoReq):
     items = []
+    errores = []
     for par in ACTIVOS:
         try:
             r = evaluar_par_5m(par, req.umbral)
             if r:
                 items.append(r)
-        except Exception:
-            continue
+        except Exception as e:
+            errores.append(f"{par}: {e}")
     items.sort(key=lambda x: x["prob_pct"], reverse=True)
     mejor = items[0] if items else None
     aptos = [x for x in items if x["prob_pct"] >= req.umbral]
-    return {"mejor": mejor, "aptos": aptos, "ranking": items}
+    return {"mejor": mejor, "aptos": aptos, "ranking": items, "errores": errores}
 
 @app.post("/api/registrar")
 def api_registrar(req: RegistrarReq):
@@ -229,6 +234,7 @@ def home():
       h2{margin:0 0 8px 0;font-size:18px}
       select,button{width:100%;padding:13px;border-radius:10px;border:0;font-size:15px;font-weight:700;margin-top:8px}
       select{background:#0f172a;color:#fff;border:1px solid #334155}
+      .btn-ping{background:#0ea5e9;color:#fff}
       .btn-scan{background:#2563eb;color:#fff}
       .btn-save{background:#475569;color:#fff}
       .btn-win{background:#16a34a;color:#fff}
@@ -239,6 +245,7 @@ def home():
     </style></head><body>
       <div class="box">
         <h2>1. Buscador de Señal (5m)</h2>
+        <button class="btn-ping" id="btnPing" onclick="ping()">PROBAR CONEXIÓN</button>
         <label>Umbral mínimo:</label>
         <select id="umbral">
           <option value="60" selected>60% o más</option>
@@ -247,7 +254,7 @@ def home():
           <option value="90">90% o más</option>
         </select>
         <button class="btn-scan" id="btnBuscar" onclick="buscar()">BUSCAR SEÑAL</button>
-        <div id="senalCard" style="margin-top:10px">Pulsa BUSCAR SEÑAL para escanear.</div>
+        <div id="senalCard" style="margin-top:10px">Pulsa PROBAR CONEXIÓN o BUSCAR SEÑAL.</div>
         <button class="btn-save" onclick="registrar()">TOMAR / GUARDAR ESTA SEÑAL</button>
       </div>
       <div class="box">
@@ -265,60 +272,97 @@ def home():
       </div>
       <script>
         let ultimaSenal = null;
+
+        async function ping(){
+          const card = document.getElementById('senalCard');
+          card.innerHTML = 'Probando conexión con el servidor...';
+          try {
+            const r = await fetch('/api/ping');
+            if(!r.ok) throw new Error('HTTP ' + r.status);
+            const d = await r.json();
+            card.innerHTML = '<b>CONEXIÓN OK</b> — Hora servidor UTC: ' + d.hora_utc;
+          } catch(e) {
+            card.innerHTML = '<b>ERROR DE CONEXIÓN:</b> ' + e;
+          }
+        }
+
         async function buscar(){
           const btn = document.getElementById('btnBuscar');
+          const card = document.getElementById('senalCard');
           const umbral = parseFloat(document.getElementById('umbral').value);
-          btn.disabled = true; btn.textContent = 'ESCANEANDO...';
-          document.getElementById('senalCard').innerHTML = 'Escaneando mercados... (si es la primera vez, puede tardar unos segundos)';
+          btn.disabled = true;
+          btn.textContent = 'ESCANEANDO...';
+          card.innerHTML = 'Escaneando mercados... espera unos segundos.';
           try {
-            const r = await fetch('/api/buscar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({umbral})});
+            const r = await fetch('/api/buscar',{
+              method:'POST',
+              headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({umbral})
+            });
+            if(!r.ok) throw new Error('HTTP ' + r.status);
             const data = await r.json();
             if(!data.mejor){
-              document.getElementById('senalCard').innerHTML = 'No se obtuvieron datos.';
+              card.innerHTML = 'No se obtuvieron datos de mercado.';
+              document.getElementById('log').textContent = JSON.stringify(data.errores || [], null, 2);
               return;
             }
             ultimaSenal = data.mejor;
             const badge = data.mejor.cumple_umbral ? 'CUMPLE UMBRAL' : 'POR DEBAJO DEL UMBRAL';
-            document.getElementById('senalCard').innerHTML =
+            card.innerHTML =
               `<b>${data.mejor.activo}</b> → <b>${data.mejor.direccion}</b> (${data.mejor.prob_pct}%) [${badge}]<br>` +
               `Precio: ${data.mejor.precio} | ${data.mejor.lectura}`;
             document.getElementById('log').textContent = JSON.stringify(data.ranking, null, 2);
           } catch(e) {
-            document.getElementById('senalCard').innerHTML = 'Error: ' + e;
+            card.innerHTML = '<b>ERROR AL BUSCAR:</b> ' + e;
+            document.getElementById('log').textContent = String(e);
           } finally {
-            btn.disabled = false; btn.textContent = 'BUSCAR SEÑAL';
+            btn.disabled = false;
+            btn.textContent = 'BUSCAR SEÑAL';
           }
         }
+
         async function registrar(){
           if(!ultimaSenal){ alert('Primero busca una señal.'); return; }
-          const r = await fetch('/api/registrar',{
-            method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({
-              activo: ultimaSenal.activo, direccion: ultimaSenal.direccion,
-              prob_pct: ultimaSenal.prob_pct, precio: ultimaSenal.precio, lectura: ultimaSenal.lectura
-            })
-          });
-          const d = await r.json();
-          document.getElementById('log').textContent = 'Guardada:\n' + JSON.stringify(d.operacion, null, 2);
+          try {
+            const r = await fetch('/api/registrar',{
+              method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({
+                activo: ultimaSenal.activo, direccion: ultimaSenal.direccion,
+                prob_pct: ultimaSenal.prob_pct, precio: ultimaSenal.precio, lectura: ultimaSenal.lectura
+              })
+            });
+            const d = await r.json();
+            document.getElementById('log').textContent = 'Guardada:\n' + JSON.stringify(d.operacion, null, 2);
+          } catch(e) {
+            document.getElementById('log').textContent = 'Error al guardar: ' + e;
+          }
         }
+
         async function marcar(resultado){
-          const r = await fetch('/api/resultado',{
-            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resultado})
-          });
-          const d = await r.json();
-          document.getElementById('log').textContent = JSON.stringify(d, null, 2);
-          await actualizarResumen();
+          try {
+            const r = await fetch('/api/resultado',{
+              method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resultado})
+            });
+            const d = await r.json();
+            document.getElementById('log').textContent = JSON.stringify(d, null, 2);
+            await actualizarResumen();
+          } catch(e) {
+            document.getElementById('log').textContent = 'Error al marcar resultado: ' + e;
+          }
         }
+
         async function actualizarResumen(){
-          const umbral = parseFloat(document.getElementById('umbral').value);
-          const r = await fetch('/api/resumen?umbral=' + umbral);
-          const s = await r.json();
-          document.getElementById('wr').textContent = (s.win_rate_real !== null) ? (s.win_rate_real + '%') : '--%';
-          document.getElementById('detalleHist').textContent =
-            `Cerradas: ${s.total_cerradas} (G: ${s.ganadas} / P: ${s.perdidas}) | Umbral sugerido: ${s.umbral_sugerido}%`;
+          try {
+            const umbral = parseFloat(document.getElementById('umbral').value);
+            const r = await fetch('/api/resumen?umbral=' + umbral);
+            const s = await r.json();
+            document.getElementById('wr').textContent = (s.win_rate_real !== null) ? (s.win_rate_real + '%') : '--%';
+            document.getElementById('detalleHist').textContent =
+              `Cerradas: ${s.total_cerradas} (G: ${s.ganadas} / P: ${s.perdidas}) | Umbral sugerido: ${s.umbral_sugerido}%`;
+          } catch(e) {}
         }
+
         actualizarResumen();
       </script>
     </body></html>
     """
-  
